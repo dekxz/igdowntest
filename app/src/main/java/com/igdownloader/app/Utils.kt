@@ -5,7 +5,7 @@ import java.util.UUID
 object Utils {
     /** Same pattern as the desktop app's clipboard monitor. */
     val IG_URL = Regex(
-        """https?://(?:www\.)?instagram\.com/(?:[a-zA-Z0-9._]+/)?(?:p|reel|reels?|tv|stories)/[A-Za-z0-9_-]+"""
+        """https?://(?:www\.)?instagram\.com/(?:stories/[a-zA-Z0-9._]+(?:/\d+)?|(?:[a-zA-Z0-9._]+/)?(?:p|reel|reels?|tv)/[A-Za-z0-9_-]+)"""
     )
 
     private val BAD_CHARS = Regex("""[\\/*?:"<>|]""")
