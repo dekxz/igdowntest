@@ -121,17 +121,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Downloads the latest stable yt-dlp and returns its version. */
     private suspend fun updateEngine(): String = withContext(Dispatchers.IO) {
-        // The library skips the download when a saved tag matches the latest release, even if
-        // the file on disk is older. Forget the tag so the file is always fetched again.
-        ctx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
-            .edit().remove("dlpVersion").commit()
-        YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
-        // ask yt-dlp itself, which also proves the new file runs
-        val req = YoutubeDLRequest(emptyList<String>())
-        req.addOption("--version")
-        val version = YoutubeDL.getInstance().execute(req).out.trim()
-        updatePrefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
-        version
+        // Fetch the release file directly: the library's updater first asks api.github.com,
+        // which refuses anonymous requests once an IP address has used up its hourly limit.
+        val target = File(
+            ctx.noBackupFilesDir,
+            "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}"
+        )
+        val fresh = File(target.path + ".new")
+        val backup = File(target.path + ".old")
+        try {
+            val url = java.net.URL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
+            val conn = url.openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            try {
+                if (conn.responseCode != 200) error("Download failed: HTTP ${conn.responseCode}")
+                conn.inputStream.use { input -> fresh.outputStream().use { input.copyTo(it) } }
+            } finally {
+                conn.disconnect()
+            }
+
+            target.copyTo(backup, overwrite = true)
+            if (!fresh.renameTo(target)) error("Could not replace yt-dlp")
+
+            // ask yt-dlp itself, which also proves the new file runs
+            val version = try {
+                val req = YoutubeDLRequest(emptyList<String>())
+                req.addOption("--version")
+                YoutubeDL.getInstance().execute(req).out.trim()
+            } catch (e: Exception) {
+                backup.renameTo(target) // put the working copy back
+                throw e
+            }
+            updatePrefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+            version
+        } finally {
+            fresh.delete()
+            backup.delete()
+        }
     }
 
     private val updatePrefs get() = ctx.getSharedPreferences("engine", Context.MODE_PRIVATE)
