@@ -105,16 +105,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         cookieStatus.value = cookies.statusText()
     }
 
-    private fun launchJob(block: suspend () -> Unit) {
+    private fun launchJob(autoUpdate: Boolean = true, block: suspend () -> Unit) {
         busy.value = true
         job = viewModelScope.launch {
             try {
                 val err = App.ready.await()
                 if (err != null) { show("Error", err); return@launch }
+                if (autoUpdate) updateEngineIfStale()
                 block()
             } finally {
                 busy.value = false
             }
+        }
+    }
+
+    /** Downloads the latest stable yt-dlp and returns its version. */
+    private suspend fun updateEngine(): String = withContext(Dispatchers.IO) {
+        // The library skips the download when a saved tag matches the latest release, even if
+        // the file on disk is older. Forget the tag so the file is always fetched again.
+        ctx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
+            .edit().remove("dlpVersion").commit()
+        YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
+        // ask yt-dlp itself, which also proves the new file runs
+        val req = YoutubeDLRequest(emptyList<String>())
+        req.addOption("--version")
+        val version = YoutubeDL.getInstance().execute(req).out.trim()
+        updatePrefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+        version
+    }
+
+    private val updatePrefs get() = ctx.getSharedPreferences("engine", Context.MODE_PRIVATE)
+
+    /**
+     * The yt-dlp bundled in the APK is too old for Instagram, so update it on first use and then
+     * daily. A failed update is logged and the current copy is used.
+     */
+    private suspend fun updateEngineIfStale() {
+        val age = System.currentTimeMillis() - updatePrefs.getLong("lastUpdate", 0L)
+        if (age in 0 until 24 * 60 * 60 * 1000L) return
+        log("--- Updating yt-dlp (once a day)... ---")
+        try {
+            log("yt-dlp version: ${updateEngine()}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("WARNING: yt-dlp update failed, downloads may not work: ${e.message}")
         }
     }
 
@@ -135,7 +170,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             val response = YoutubeDL.getInstance().execute(req, pid) { progress, _, line ->
                 // Skip per-percent spam, keep the meaningful lines.
-                if (line.isNotBlank() && !(line.contains("ETA") && !line.contains("100%"))) log(line.trim())
+                if (line.isNotBlank() && !line.startsWith("{") && !(line.contains("ETA") && !line.contains("100%"))) log(line.trim())
             }
             response.out
         }
@@ -153,7 +188,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         qualityIndex.value = 0
         launchJob {
             try {
-                val out = ytdlp(u) { addOption("--list-formats") }
+                val out = ytdlp(u) {
+                    addOption("--list-formats")
+                    addOption("--ignore-no-formats-error")
+                }
                 val parsed = parseFormats(out)
                 if (parsed.isEmpty()) log("\nCould not parse specific formats, will use 'best'.")
                 qualities.value = listOf(Quality("Best", "best")) + parsed
@@ -250,7 +288,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (cancelled) onCancelled()
             else {
                 log("\nERROR: ${e.message}")
-                show("Download Failed", "The process failed. Please check the log for details.")
+                val reason = e.message.orEmpty().lines().lastOrNull { it.startsWith("ERROR") } ?: e.message
+                show("Download Failed", "${reason.orEmpty().take(300)}\n\nThe log has the full details.")
             }
         } finally {
             work.deleteRecursively()
@@ -263,30 +302,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         show("Cancelled", "The operation was cancelled.")
     }
 
+    private suspend fun postEntries(u: String): List<PostEntry> = PostInfo.parse(
+        ytdlp(u) {
+            addOption("-J")
+            // photo posts have no video formats; still return their picture URLs
+            addOption("--ignore-no-formats-error")
+        }
+    )
+
     private suspend fun downloadMedia(u: String, fmt: Fmt, ident: String, work: File): Int {
-        log("--- Fetching post info to create filename... ---")
-        val titles = ytdlp(u) { addOption("--get-title") }
-            .lines().map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("[") && !it.startsWith("WARNING") && !it.startsWith("ERROR") }
-        if (titles.isEmpty()) error("No available video tracks detected.")
+        log("--- Fetching post info... ---")
+        val all = try {
+            postEntries(u)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // yt-dlp can't read photo stories; the image downloader can
+            if (cancelled || fmt != Fmt.MP4 || Utils.extractStoryMediaId(u) == null) throw e
+            log("yt-dlp: ${e.message}")
+            emptyList()
+        }
+        if (all.isEmpty() && fmt == Fmt.MP4 && Utils.extractStoryMediaId(u) != null) {
+            return downloadImages(u, work)
+        }
+        // MP4 mode saves everything in the post; GIF and MP3 only make sense for videos
+        val entries = if (fmt == Fmt.MP4) all else all.filter { it.isVideo }
+        if (entries.isEmpty()) error("No video found in this post.")
 
         val username = Utils.extractUsername(u)
         var saved = 0
         var failedTracks = 0
 
-        titles.forEachIndexed { i, rawTitle ->
+        entries.forEachIndexed { i, entry ->
             currentCoroutineContext().ensureActive()
-            val idx = i + 1
-            // Instagram titles look like "Video by mommy"; GIFs are named "GIF by mommy"
-            val title = if (fmt == Fmt.GIF) rawTitle.replaceFirst(Regex("^Video\\b"), "GIF") else rawTitle
-            val base = if (titles.size > 1) {
-                log("\n--- Processing Media Track $idx of ${titles.size} ---")
+            val idx = entry.index
+            // Instagram titles look like "Video by mommy"; GIFs and photos are named to match
+            val word = if (!entry.isVideo) "Photo" else if (fmt == Fmt.GIF) "GIF" else "Video"
+            val title = entry.title.replaceFirst(Regex("^Video\\b"), word)
+            val base = if (all.size > 1) {
+                log("\n--- Processing item ${i + 1} of ${entries.size} ---")
                 if (username != null) "$username - ${title}_$idx" else "${title}_$idx"
             } else {
                 if (username != null) "$username - $title" else title
             }
             val name = Utils.sanitizeFilename(base)
             log("Sanitized Filename: $name\n")
+
+            if (!entry.isVideo) {
+                val imageUrl = entry.imageUrl ?: error("Instagram returned no picture for item $idx.")
+                images.download(imageUrl, File(work, "$name.jpg"))
+                val (n, failed) = exportOutputs(work)
+                saved += n
+                if (n == 0 || failed > 0) failedTracks++
+                return@forEachIndexed
+            }
 
             // '%' must be escaped inside yt-dlp output templates
             val template = File(work, name.replace("%", "%%")).absolutePath + ".%(ext)s"
@@ -339,7 +408,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (failedTracks > 0) {
             error(
-                "$failedTracks of ${titles.size} track(s) could not be saved. " +
+                "$failedTracks of ${entries.size} item(s) could not be saved. " +
                     "This post was NOT added to the history, so you can retry it."
             )
         }
@@ -348,7 +417,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun downloadImages(u: String, work: File): Int {
         log("--- Starting image/carousel download (handles multiple photos automatically) ---")
-        val items = images.fetch(u)
+        val items = try {
+            images.fetch(u)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("Direct request failed (${e.message}). Trying yt-dlp...")
+            val found = postEntries(u).mapNotNull { p ->
+                p.imageUrl?.let { InstagramImages.ImageItem(it, p.username, p.caption, p.shortcode) }
+            }
+            if (found.isEmpty()) throw e
+            found
+        }
         log("Found ${items.size} image(s)")
         var saved = 0
         var failedImages = 0
@@ -403,19 +483,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (busy.value) return
         logText.value = ""
         log("--- Updating yt-dlp... ---")
-        launchJob {
+        launchJob(autoUpdate = false) {
             try {
-                val version = withContext(Dispatchers.IO) {
-                    // The library skips the download when a saved tag matches the latest release, even if
-                    // the file on disk is older. Forget the tag so the file is always fetched again.
-                    ctx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
-                        .edit().remove("dlpVersion").commit()
-                    YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
-                    // ask yt-dlp itself, which also proves the new file runs
-                    val req = YoutubeDLRequest(emptyList<String>())
-                    req.addOption("--version")
-                    YoutubeDL.getInstance().execute(req).out.trim()
-                }
+                val version = updateEngine()
                 log("yt-dlp version now: $version")
                 show("yt-dlp", "Update finished. Version now: $version")
             } catch (e: CancellationException) {
